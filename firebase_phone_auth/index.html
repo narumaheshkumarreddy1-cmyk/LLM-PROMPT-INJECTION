@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Firebase Phone OTP Login</title>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+  <style>
+    * { box-sizing: border-box; font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; padding: 2px 0; background: transparent; color: #0f172a; }
+    .label { display: block; font-size: 0.85rem; font-weight: 600; color: #334155; margin-bottom: 6px; }
+    .hint { font-size: 0.78rem; color: #64748b; margin-top: 4px; margin-bottom: 10px; line-height: 1.4; }
+    .phone-row { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; margin-bottom: 6px; }
+    .country-wrap { position: relative; flex: 0 0 185px; min-width: 165px; }
+    .phone-wrap { flex: 1 1 180px; min-width: 160px; }
+    .country-trigger {
+      width: 100%; height: 42px; padding: 8px 10px; font-size: 0.88rem; color: #0f172a;
+      background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px;
+      display: flex; align-items: center; justify-content: space-between; cursor: pointer;
+      text-align: left; transition: border-color 0.15s ease;
+    }
+    .country-trigger:hover, .country-trigger:focus { border-color: #2563eb; background: #ffffff; outline: none; }
+    .country-trigger-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+    .country-caret { font-size: 0.7rem; color: #64748b; margin-left: 6px; }
+    .country-dropdown {
+      position: absolute; top: 46px; left: 0; width: 290px; max-width: 90vw;
+      background: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px;
+      box-shadow: 0 10px 25px rgba(15, 23, 42, 0.12); z-index: 9999; display: none;
+      overflow: hidden;
+    }
+    .country-dropdown.open { display: block; }
+    .country-search {
+      width: 100%; padding: 9px 12px; font-size: 0.85rem; border: none;
+      border-bottom: 1px solid #e2e8f0; outline: none; background: #f8fafc; color: #0f172a;
+    }
+    .country-list { max-height: 190px; overflow-y: auto; }
+    .country-item {
+      padding: 8px 12px; font-size: 0.85rem; cursor: pointer; display: flex;
+      justify-content: space-between; align-items: center; color: #0f172a;
+    }
+    .country-item:hover, .country-item.active { background: #eff6ff; color: #1d4ed8; }
+    .country-dial { font-size: 0.8rem; color: #64748b; font-weight: 600; }
+    .input {
+      width: 100%; height: 42px; padding: 10px 12px; font-size: 0.92rem; color: #0f172a;
+      background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; outline: none;
+      transition: border-color 0.15s ease;
+    }
+    .input:focus { border-color: #2563eb; background: #ffffff; }
+    .otp-input { margin-bottom: 10px; letter-spacing: 0.18em; font-weight: 600; text-align: center; }
+    .e164-preview {
+      display: inline-block; font-size: 0.76rem; color: #1e40af; background: #eff6ff;
+      border: 1px solid #bfdbfe; border-radius: 6px; padding: 2px 8px; margin-bottom: 10px;
+    }
+    .btn {
+      width: 100%; padding: 10px 14px; font-size: 0.92rem; font-weight: 600;
+      border-radius: 8px; border: none; cursor: pointer; transition: opacity 0.15s ease;
+    }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn-primary { background: #2563eb; color: #ffffff; }
+    .btn-primary:hover:not(:disabled) { background: #1d4ed8; }
+    .btn-row { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+    .btn-secondary {
+      flex: 1 1 130px; background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1;
+      padding: 9px 10px; font-size: 0.84rem; font-weight: 600; border-radius: 8px; cursor: pointer;
+    }
+    .btn-secondary:hover:not(:disabled) { background: #e2e8f0; }
+    .btn-secondary:disabled { opacity: 0.55; cursor: not-allowed; }
+    .alert {
+      margin-top: 10px; padding: 10px 12px; border-radius: 8px; font-size: 0.83rem; line-height: 1.45;
+      display: none;
+    }
+    .alert-error { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+    .alert-success { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+    .alert-info { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }
+    .hidden { display: none; }
+    @media (max-width: 460px) {
+      .country-wrap { flex: 1 1 100%; }
+      .phone-wrap { flex: 1 1 100%; }
+    }
+  </style>
+</head>
+<body>
+  <div id="step-phone">
+    <label class="label">Country &amp; Phone Number</label>
+    <div class="phone-row">
+      <div class="country-wrap" id="country-wrap">
+        <button id="country-trigger" class="country-trigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+          <span id="country-trigger-text" class="country-trigger-text">🇮🇳 India (+91)</span>
+          <span class="country-caret">▼</span>
+        </button>
+        <div id="country-dropdown" class="country-dropdown">
+          <input id="country-search" class="country-search" type="text" placeholder="Search country or code..." />
+          <div id="country-list" class="country-list" role="listbox"></div>
+        </div>
+      </div>
+      <div class="phone-wrap">
+        <input id="phone-input" class="input" type="tel" placeholder="9014216539" autocomplete="tel-national" />
+      </div>
+    </div>
+    <div id="e164-preview" class="e164-preview hidden"></div>
+    <div class="hint">
+      Enter your mobile number without the country code. Supports configured Firebase test numbers and live SMS OTP.
+    </div>
+    <button id="send-otp-btn" class="btn btn-primary" type="button">Send OTP</button>
+  </div>
+
+  <div id="step-otp" class="hidden">
+    <div id="otp-target-hint" class="hint" style="margin-top:0;"></div>
+    <label class="label" for="otp-input">6-digit Verification Code</label>
+    <input id="otp-input" class="input otp-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" />
+    <button id="verify-otp-btn" class="btn btn-primary" type="button">Verify &amp; Sign In</button>
+    <div class="btn-row">
+      <button id="resend-btn" class="btn-secondary" type="button">Resend OTP</button>
+      <button id="reset-btn" class="btn-secondary" type="button">Change Number</button>
+    </div>
+  </div>
+
+  <div id="recaptcha-container"></div>
+  <div id="status-box" class="alert"></div>
+
+  <script>
+    const COUNTRIES = [
+      { name: "India", flag: "🇮🇳", dial: "+91", example: "9014216539", min: 10, max: 10 },
+      { name: "United States", flag: "🇺🇸", dial: "+1", example: "4155552671", min: 10, max: 10 },
+      { name: "United Kingdom", flag: "🇬🇧", dial: "+44", example: "7911123456", min: 10, max: 10 },
+      { name: "Canada", flag: "🇨🇦", dial: "+1", example: "4165550199", min: 10, max: 10 },
+      { name: "Australia", flag: "🇦🇺", dial: "+61", example: "412345678", min: 9, max: 9 },
+      { name: "United Arab Emirates", flag: "🇦🇪", dial: "+971", example: "501234567", min: 9, max: 9 },
+      { name: "Singapore", flag: "🇸🇬", dial: "+65", example: "81234567", min: 8, max: 8 },
+      { name: "Germany", flag: "🇩🇪", dial: "+49", example: "15123456789", min: 10, max: 11 },
+      { name: "France", flag: "🇫🇷", dial: "+33", example: "612345678", min: 9, max: 9 },
+      { name: "Japan", flag: "🇯🇵", dial: "+81", example: "9012345678", min: 10, max: 10 },
+      { name: "South Korea", flag: "🇰🇷", dial: "+82", example: "1012345678", min: 9, max: 10 },
+      { name: "Saudi Arabia", flag: "🇸🇦", dial: "+966", example: "501234567", min: 9, max: 9 },
+      { name: "Qatar", flag: "🇶🇦", dial: "+974", example: "33123456", min: 8, max: 8 },
+      { name: "Malaysia", flag: "🇲🇾", dial: "+60", example: "123456789", min: 9, max: 10 },
+      { name: "Indonesia", flag: "🇮🇩", dial: "+62", example: "8123456789", min: 9, max: 12 },
+      { name: "Pakistan", flag: "🇵🇰", dial: "+92", example: "3001234567", min: 10, max: 10 },
+      { name: "Bangladesh", flag: "🇧🇩", dial: "+880", example: "1712345678", min: 10, max: 10 },
+      { name: "Sri Lanka", flag: "🇱🇰", dial: "+94", example: "712345678", min: 9, max: 9 },
+      { name: "Nepal", flag: "🇳🇵", dial: "+977", example: "9841234567", min: 10, max: 10 },
+      { name: "New Zealand", flag: "🇳🇿", dial: "+64", example: "211234567", min: 8, max: 10 },
+      { name: "Ireland", flag: "🇮🇪", dial: "+353", example: "851234567", min: 9, max: 9 },
+      { name: "Netherlands", flag: "🇳🇱", dial: "+31", example: "612345678", min: 9, max: 9 },
+      { name: "Switzerland", flag: "🇨🇭", dial: "+41", example: "791234567", min: 9, max: 9 },
+      { name: "Sweden", flag: "🇸🇪", dial: "+46", example: "701234567", min: 9, max: 9 },
+      { name: "Italy", flag: "🇮🇹", dial: "+39", example: "3123456789", min: 9, max: 10 },
+      { name: "Spain", flag: "🇪🇸", dial: "+34", example: "612345678", min: 9, max: 9 },
+      { name: "Brazil", flag: "🇧🇷", dial: "+55", example: "11912345678", min: 10, max: 11 },
+      { name: "Mexico", flag: "🇲🇽", dial: "+52", example: "5512345678", min: 10, max: 10 },
+      { name: "South Africa", flag: "🇿🇦", dial: "+27", example: "711234567", min: 9, max: 9 },
+      { name: "Nigeria", flag: "🇳🇬", dial: "+234", example: "8021234567", min: 10, max: 10 },
+      { name: "Philippines", flag: "🇵🇭", dial: "+63", example: "9171234567", min: 10, max: 10 },
+      { name: "Thailand", flag: "🇹🇭", dial: "+66", example: "812345678", min: 9, max: 9 },
+      { name: "Vietnam", flag: "🇻🇳", dial: "+84", example: "912345678", min: 9, max: 10 },
+      { name: "Israel", flag: "🇮🇱", dial: "+972", example: "501234567", min: 9, max: 9 },
+      { name: "Poland", flag: "🇵🇱", dial: "+48", example: "512345678", min: 9, max: 9 }
+    ];
+
+    let selectedCountry = COUNTRIES[0]; // Default: India (+91)
+    let firebaseReady = false;
+    let recaptchaVerifier = null;
+    let confirmationResult = null;
+    let currentPhone = "";
+    let resendTimer = null;
+
+    function sendMsg(type, payload) {
+      window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, payload || {}), "*");
+    }
+
+    function updateHeight() {
+      const ddOpen = document.getElementById("country-dropdown").classList.contains("open");
+      const baseH = document.body.scrollHeight + 16;
+      sendMsg("streamlit:setFrameHeight", { height: Math.max(ddOpen ? Math.max(baseH, 310) : baseH, 200) });
+    }
+
+    function renderCountryList(filterText) {
+      const list = document.getElementById("country-list");
+      const q = (filterText || "").trim().toLowerCase();
+      list.innerHTML = "";
+      const filtered = COUNTRIES.filter(c =>
+        !q || c.name.toLowerCase().includes(q) || c.dial.includes(q)
+      );
+      if (!filtered.length) {
+        const empty = document.createElement("div");
+        empty.className = "country-item";
+        empty.textContent = "No matching country";
+        empty.style.color = "#64748b";
+        list.appendChild(empty);
+        return;
+      }
+      filtered.forEach(c => {
+        const item = document.createElement("div");
+        item.className = "country-item" + (c.name === selectedCountry.name ? " active" : "");
+        item.innerHTML = `<span>${c.flag} ${c.name}</span><span class="country-dial">${c.dial}</span>`;
+        item.addEventListener("click", () => selectCountry(c));
+        list.appendChild(item);
+      });
+    }
+
+    function selectCountry(country) {
+      selectedCountry = country;
+      document.getElementById("country-trigger-text").textContent = `${country.flag} ${country.name} (${country.dial})`;
+      document.getElementById("phone-input").placeholder = country.example;
+      document.getElementById("country-dropdown").classList.remove("open");
+      document.getElementById("country-trigger").setAttribute("aria-expanded", "false");
+      updateE164Preview();
+      updateHeight();
+    }
+
+    function combineToE164(rawInput, country) {
+      const trimmed = (rawInput || "").trim();
+      if (!trimmed) return { valid: false, e164: "", error: "Please enter your phone number." };
+
+      // If user pasted a full +E.164 number directly
+      if (trimmed.startsWith("+")) {
+        const cleaned = "+" + trimmed.slice(1).replace(/\D/g, "");
+        if (!/^\+[1-9]\d{6,14}$/.test(cleaned)) {
+          return { valid: false, e164: cleaned, error: "Invalid international phone number format." };
+        }
+        return { valid: true, e164: cleaned, error: "" };
+      }
+
+      let digits = trimmed.replace(/\D/g, "");
+      if (!digits) {
+        return { valid: false, e164: "", error: "Phone number must contain digits only." };
+      }
+      // Strip single leading trunk 0 if user typed e.g. 09014216539
+      if (digits.startsWith("0") && digits.length > country.min) {
+        digits = digits.slice(1);
+      }
+      if (digits.length < country.min || digits.length > country.max) {
+        return {
+          valid: false,
+          e164: country.dial + digits,
+          error: `Enter a valid ${country.name} phone number (${country.min === country.max ? country.min : country.min + "-" + country.max} digits, e.g. ${country.example}).`
+        };
+      }
+      const e164 = country.dial + digits;
+      if (!/^\+[1-9]\d{6,14}$/.test(e164)) {
+        return { valid: false, e164: e164, error: "Invalid phone number format." };
+      }
+      return { valid: true, e164: e164, error: "" };
+    }
+
+    function updateE164Preview() {
+      const raw = document.getElementById("phone-input").value;
+      const prev = document.getElementById("e164-preview");
+      const digits = raw.replace(/\D/g, "");
+      if (!digits) {
+        prev.classList.add("hidden");
+        prev.textContent = "";
+      } else {
+        const res = combineToE164(raw, selectedCountry);
+        prev.textContent = "Final E.164 number: " + res.e164;
+        prev.classList.remove("hidden");
+      }
+      updateHeight();
+    }
+
+    function showStatus(msg, kind) {
+      const box = document.getElementById("status-box");
+      box.textContent = msg;
+      box.className = "alert " + (kind === "error" ? "alert-error" : kind === "success" ? "alert-success" : "alert-info");
+      box.style.display = "block";
+      updateHeight();
+    }
+
+    function clearStatus() {
+      const box = document.getElementById("status-box");
+      box.style.display = "none";
+      box.textContent = "";
+      updateHeight();
+    }
+
+    function mapFirebaseError(err) {
+      const code = (err && err.code) ? String(err.code) : "";
+      const msg = (err && err.message) ? String(err.message) : "Authentication failed.";
+      if (code === "auth/invalid-verification-code") return "Invalid OTP code. Please check the 6-digit verification code and try again.";
+      if (code === "auth/code-expired") return "Verification code has expired. Click Resend OTP to get a new code.";
+      if (code === "auth/missing-verification-code") return "Please enter the 6-digit verification code.";
+      if (code === "auth/invalid-phone-number") return "Invalid phone number format. Please verify your country code and digits.";
+      if (code === "auth/missing-phone-number") return "Please enter a phone number.";
+      if (code === "auth/too-many-requests") return "Too many attempts. Please wait a few minutes before requesting another OTP.";
+      if (code === "auth/quota-exceeded") return "Firebase SMS quota exceeded. Use a configured Firebase test number or check Firebase Console billing/quota.";
+      if (code === "auth/captcha-check-failed" || code === "auth/invalid-app-credential") {
+        return "reCAPTCHA or SMS verification failed. Confirm your domain is authorized and India (+91) is allowed under Firebase SMS Region Policy.";
+      }
+      if (code === "auth/unauthorized-domain") {
+        return `Domain "${window.location.hostname}" is not authorized in Firebase Console -> Authentication -> Settings -> Authorized domains.`;
+      }
+      if (code === "auth/operation-not-allowed") {
+        return "Phone Sign-In is not enabled in Firebase Console (Authentication -> Sign-in method -> Phone). Enable it in Firebase Console and try again.";
+      }
+      if (code === "auth/network-request-failed") return "Network error while contacting Firebase. Check your internet connection.";
+      return "Authentication failed (" + (code || "error") + "): " + msg;
+    }
+
+    function rebuildRecaptcha() {
+      if (recaptchaVerifier) {
+        try { recaptchaVerifier.clear(); } catch (e) {}
+      }
+      document.getElementById("recaptcha-container").innerHTML = "";
+      recaptchaVerifier = new firebase.auth.RecaptchaVerifier("recaptcha-container", { size: "invisible" });
+    }
+
+    function initFirebase(cfg) {
+      if (firebaseReady || !cfg || !cfg.apiKey) return;
+      if (!firebase.apps.length) {
+        firebase.initializeApp(cfg);
+      }
+      rebuildRecaptcha();
+      firebaseReady = true;
+    }
+
+    function startResendCooldown(seconds) {
+      const resendBtn = document.getElementById("resend-btn");
+      if (resendTimer) clearInterval(resendTimer);
+      let remaining = seconds;
+      resendBtn.disabled = true;
+      resendBtn.textContent = `Resend OTP (${remaining}s)`;
+      resendTimer = setInterval(() => {
+        remaining -= 1;
+        if (remaining <= 0) {
+          clearInterval(resendTimer);
+          resendTimer = null;
+          resendBtn.disabled = false;
+          resendBtn.textContent = "Resend OTP";
+        } else {
+          resendBtn.textContent = `Resend OTP (${remaining}s)`;
+        }
+      }, 1000);
+    }
+
+    function resetToPhoneStep() {
+      confirmationResult = null;
+      if (resendTimer) { clearInterval(resendTimer); resendTimer = null; }
+      document.getElementById("otp-input").value = "";
+      document.getElementById("step-otp").classList.add("hidden");
+      document.getElementById("step-phone").classList.remove("hidden");
+      if (firebaseReady) rebuildRecaptcha();
+      clearStatus();
+      updateHeight();
+    }
+
+    async function sendOtpToPhone(e164Phone, isResend) {
+      clearStatus();
+      if (!firebaseReady) {
+        showStatus("Firebase configuration is not initialized.", "error");
+        return;
+      }
+      const sendBtn = document.getElementById("send-otp-btn");
+      const resendBtn = document.getElementById("resend-btn");
+      sendBtn.disabled = true;
+      sendBtn.textContent = isResend ? "Resending..." : "Sending OTP...";
+      if (isResend) {
+        resendBtn.disabled = true;
+        rebuildRecaptcha();
+      }
+      try {
+        confirmationResult = await firebase.auth().signInWithPhoneNumber(e164Phone, recaptchaVerifier);
+        currentPhone = e164Phone;
+        document.getElementById("step-phone").classList.add("hidden");
+        document.getElementById("step-otp").classList.remove("hidden");
+        document.getElementById("otp-target-hint").textContent = "Verification code sent to " + e164Phone;
+        showStatus(
+          isResend ? "A new OTP has been sent. Please enter the 6-digit code." : "OTP sent! Enter the 6-digit verification code.",
+          "info"
+        );
+        startResendCooldown(30);
+        document.getElementById("otp-input").focus();
+      } catch (err) {
+        showStatus(mapFirebaseError(err), "error");
+        rebuildRecaptcha();
+      } finally {
+        sendBtn.disabled = false;
+        sendBtn.textContent = "Send OTP";
+      }
+    }
+
+    async function handleSendOtp() {
+      const check = combineToE164(document.getElementById("phone-input").value, selectedCountry);
+      if (!check.valid) {
+        showStatus(check.error, "error");
+        return;
+      }
+      await sendOtpToPhone(check.e164, false);
+    }
+
+    async function handleVerifyOtp() {
+      clearStatus();
+      if (!confirmationResult) {
+        showStatus("Verification session expired. Please request a new OTP.", "error");
+        resetToPhoneStep();
+        return;
+      }
+      const code = document.getElementById("otp-input").value.trim();
+      if (!/^\d{6}$/.test(code)) {
+        showStatus("Please enter a valid 6-digit numeric OTP code.", "error");
+        return;
+      }
+
+      const btn = document.getElementById("verify-otp-btn");
+      btn.disabled = true;
+      btn.textContent = "Verifying...";
+      try {
+        const cred = await confirmationResult.confirm(code);
+        const idToken = await cred.user.getIdToken();
+        showStatus("Phone verified! Signing in to AI Workspace...", "success");
+        sendMsg("streamlit:setComponentValue", {
+          value: {
+            idToken: idToken,
+            phoneNumber: cred.user.phoneNumber || currentPhone,
+            uid: cred.user.uid || "",
+            nonce: Date.now()
+          }
+        });
+      } catch (err) {
+        showStatus(mapFirebaseError(err), "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Verify & Sign In";
+      }
+    }
+
+    // Country dropdown interactions
+    document.getElementById("country-trigger").addEventListener("click", (e) => {
+      e.stopPropagation();
+      const dd = document.getElementById("country-dropdown");
+      const open = dd.classList.toggle("open");
+      document.getElementById("country-trigger").setAttribute("aria-expanded", String(open));
+      if (open) {
+        renderCountryList("");
+        document.getElementById("country-search").value = "";
+        document.getElementById("country-search").focus();
+      }
+      updateHeight();
+    });
+    document.getElementById("country-search").addEventListener("input", (e) => {
+      renderCountryList(e.target.value);
+    });
+    document.getElementById("country-search").addEventListener("click", (e) => e.stopPropagation());
+    document.addEventListener("click", () => {
+      const dd = document.getElementById("country-dropdown");
+      if (dd.classList.contains("open")) {
+        dd.classList.remove("open");
+        document.getElementById("country-trigger").setAttribute("aria-expanded", "false");
+        updateHeight();
+      }
+    });
+
+    document.getElementById("phone-input").addEventListener("input", updateE164Preview);
+    document.getElementById("send-otp-btn").addEventListener("click", handleSendOtp);
+    document.getElementById("resend-btn").addEventListener("click", () => {
+      if (currentPhone) sendOtpToPhone(currentPhone, true);
+    });
+    document.getElementById("verify-otp-btn").addEventListener("click", handleVerifyOtp);
+    document.getElementById("reset-btn").addEventListener("click", resetToPhoneStep);
+    document.getElementById("phone-input").addEventListener("keydown", function(e) {
+      if (e.key === "Enter") { e.preventDefault(); handleSendOtp(); }
+    });
+    document.getElementById("otp-input").addEventListener("keydown", function(e) {
+      if (e.key === "Enter") { e.preventDefault(); handleVerifyOtp(); }
+    });
+
+    window.addEventListener("message", function(event) {
+      if (!event.data || event.data.type !== "streamlit:render") return;
+      const args = event.data.args || {};
+      if (args.firebaseConfig) {
+        initFirebase(args.firebaseConfig);
+      }
+      updateHeight();
+    });
+
+    renderCountryList("");
+    sendMsg("streamlit:componentReady", { apiVersion: 1 });
+    updateHeight();
+  </script>
+</body>
+</html>

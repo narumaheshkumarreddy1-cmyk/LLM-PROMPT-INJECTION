@@ -11,6 +11,7 @@ import json
 import html
 import io
 import urllib.parse
+import urllib.request
 from PIL import Image
 from streamlit.runtime.scriptrunner import get_script_run_ctx
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -675,6 +676,101 @@ if "trigger_print_sid" not in st.session_state:
 if "last_security_result" not in st.session_state:
     st.session_state.last_security_result = None
 
+def get_firebase_config():
+    """
+    Retrieves Firebase Web App configuration from Streamlit secrets ([firebase])
+    or environment variables. Returns a dict if valid, else None.
+    """
+    required_keys = ["apiKey", "authDomain", "projectId", "appId"]
+    optional_keys = ["storageBucket", "messagingSenderId", "measurementId"]
+    cfg = {}
+
+    if hasattr(st, "secrets"):
+        try:
+            fb_sec = st.secrets.get("firebase", {})
+            if isinstance(fb_sec, dict) or hasattr(fb_sec, "get"):
+                for k in required_keys + optional_keys:
+                    val = fb_sec.get(k, "")
+                    if val:
+                        cfg[k] = str(val).strip()
+        except Exception:
+            pass
+
+    env_map = {
+        "apiKey": "FIREBASE_API_KEY",
+        "authDomain": "FIREBASE_AUTH_DOMAIN",
+        "projectId": "FIREBASE_PROJECT_ID",
+        "storageBucket": "FIREBASE_STORAGE_BUCKET",
+        "messagingSenderId": "FIREBASE_MESSAGING_SENDER_ID",
+        "appId": "FIREBASE_APP_ID",
+        "measurementId": "FIREBASE_MEASUREMENT_ID",
+    }
+    for k, env_name in env_map.items():
+        if not cfg.get(k):
+            ev = os.environ.get(env_name, "").strip()
+            if ev:
+                cfg[k] = ev
+
+    if all(cfg.get(k) for k in required_keys):
+        return cfg
+    return None
+
+def verify_firebase_id_token(id_token: str, api_key: str) -> tuple[bool, str, str]:
+    """
+    Verifies a Firebase ID token server-side using Google Identity Toolkit REST API.
+    Returns (is_valid, phone_or_uid, error_message).
+    """
+    if not id_token or not isinstance(id_token, str):
+        return False, "", "Missing Firebase verification token."
+    if not api_key or not isinstance(api_key, str):
+        return False, "", "Firebase API key is not configured."
+
+    endpoint = f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={urllib.parse.quote(api_key.strip())}"
+    payload = json.dumps({"idToken": id_token.strip()}).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        users = data.get("users") or []
+        if not users:
+            return False, "", "Authentication failed: No verified user returned by Firebase."
+        user_info = users[0]
+        if user_info.get("disabled"):
+            return False, "", "Authentication failed: This Firebase account has been disabled."
+        phone_number = (user_info.get("phoneNumber") or "").strip()
+        uid = (user_info.get("localId") or "").strip()
+        if not phone_number:
+            return False, "", "Authentication failed: Verified token does not contain a phone number."
+        return True, phone_number or uid, ""
+    except urllib.error.HTTPError as e:
+        err_msg = ""
+        try:
+            err_body = json.loads(e.read().decode("utf-8", errors="replace"))
+            err_msg = err_body.get("error", {}).get("message", "")
+        except Exception:
+            pass
+        if "TOKEN_EXPIRED" in err_msg:
+            return False, "", "Verification session expired. Please request a new OTP and try again."
+        if "INVALID_ID_TOKEN" in err_msg:
+            return False, "", "Invalid authentication token. Please verify the OTP again."
+        if "USER_DISABLED" in err_msg:
+            return False, "", "This account has been disabled."
+        return False, "", f"Firebase verification error ({e.code}): {err_msg or e.reason}"
+    except Exception as e:
+        return False, "", f"Unable to verify Firebase authentication: {e}"
+
+_FIREBASE_PHONE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "firebase_phone_auth")
+_firebase_phone_component = (
+    st.components.v1.declare_component("firebase_phone_auth", path=_FIREBASE_PHONE_DIR)
+    if os.path.isdir(_FIREBASE_PHONE_DIR)
+    else None
+)
+
 def google_auth_configured():
     try:
         auth_config = st.secrets["auth"]
@@ -718,7 +814,7 @@ def render_login_screen():
     st.markdown('<h2 style="color: #0f172a; font-weight: 800; margin: 0.3rem 0 0.8rem 0;">Welcome to AI Workspace</h2>', unsafe_allow_html=True)
     st.markdown('<p style="color: #64748b; font-size: 0.95rem; line-height: 1.5; margin-bottom: 1.5rem;">Sign in to scan prompts for prompt injection, verify semantic safety, and inspect model telemetry.</p>', unsafe_allow_html=True)
 
-    login_tab, phone_tab = st.tabs(["🔑 Sign in with Google / Email", "📱 Phone Verification"])
+    login_tab, phone_tab = st.tabs(["🔑 Sign in with Google / Email", "📱 Phone OTP Login"])
     with login_tab:
         if st.button("🚀 Enter AI Workspace (Instant Access)", type="primary", width="stretch"):
             st.session_state.authenticated = True
@@ -749,16 +845,26 @@ def render_login_screen():
                 st.error("Please enter a valid email and password.")
 
     with phone_tab:
-        with st.form("phone_login_form"):
-            phone = st.text_input("Phone number", placeholder="+91 98765 43210")
-            code = st.text_input("Verification code", placeholder="6-digit OTP code")
-            submitted = st.form_submit_button("Verify & Sign In", type="primary", width="stretch")
-            if submitted:
-                if phone.strip() and code.strip().isdigit() and len(code.strip()) == 6:
-                    st.session_state.authenticated = True
-                    st.session_state.auth_user = phone.strip()
-                    st.rerun()
-                st.error("Enter a valid phone number and 6-digit verification code.")
+        fb_cfg = get_firebase_config()
+        if not fb_cfg or _firebase_phone_component is None:
+            st.warning("Firebase Phone Authentication is not configured. Add `[firebase]` credentials to `.streamlit/secrets.toml`.")
+        else:
+            st.caption("Verify your phone number via Firebase Phone Authentication (SMS OTP or configured Firebase test number).")
+            fb_result = _firebase_phone_component(firebaseConfig=fb_cfg, key="firebase_phone_otp_widget")
+            if isinstance(fb_result, dict) and fb_result.get("idToken"):
+                nonce = fb_result.get("nonce")
+                if nonce != st.session_state.get("_last_fb_nonce"):
+                    st.session_state._last_fb_nonce = nonce
+                    ok, verified_phone, err_msg = verify_firebase_id_token(
+                        fb_result["idToken"], fb_cfg["apiKey"]
+                    )
+                    if ok:
+                        st.session_state.authenticated = True
+                        st.session_state.auth_user = verified_phone
+                        st.session_state.auth_provider = "firebase_phone"
+                        st.rerun()
+                    else:
+                        st.error(err_msg or "Phone authentication failed. Please try again.")
 
     st.markdown('</div>', unsafe_allow_html=True)
 
@@ -2498,6 +2604,357 @@ def craft_engineered_prompt(user_input, history_messages=None, engine_choice="",
     )
 
 # ---------------------------------------------------------
+# 7B. DYNAMIC FACTUAL GROUNDING & VERIFICATION ENGINE
+# ---------------------------------------------------------
+_FACTUAL_HTTP_HEADERS = {
+    "User-Agent": "LLMSecurityGateway/2.0 (Educational Factual Grounding; python-urllib)"
+}
+
+def _is_followup_query(user_input: str, history_messages=None) -> bool:
+    """Detects whether user_input is a conversational follow-up referring to a prior turn."""
+    if not history_messages:
+        return False
+    q_low = (user_input or "").strip().lower()
+    if re.search(r"\b(he|she|his|her|him|they|their|them|its|that person|that leader|that actor|that scheme|that film|that event|this)\b", q_low):
+        return True
+    followup_phrases = [
+        "more information", "tell me more", "explain further", "elaborate", "go deeper",
+        "more details", "continue", "what else", "what about", "how about", "and his", "and her",
+        "their career", "his career", "her career", "early life", "achievements", "awards", "schemes"
+    ]
+    if any(p in q_low for p in followup_phrases):
+        return True
+    return False
+
+def should_retrieve_factual_context(user_input: str, history_messages=None) -> bool:
+    """
+    Determines whether a GENERAL_CHAT query warrants external factual retrieval.
+    Skips simple conversational greetings, creative writing, and pure math/syntax requests
+    to avoid unnecessary external calls.
+    """
+    text = (user_input or "").strip()
+    if not text or len(text) < 4:
+        return False
+
+    q_low = text.lower()
+
+    # Skip simple conversational greetings / acknowledgments
+    conversational_only = {
+        "hi", "hello", "hey", "good morning", "good evening", "good afternoon",
+        "thanks", "thank you", "ok", "okay", "bye", "goodbye", "how are you",
+        "who are you", "what can you do", "help"
+    }
+    if q_low.rstrip("?!. ") in conversational_only:
+        return False
+
+    # Skip pure creative writing, study roadmaps, or programming implementation requests
+    if re.search(r"\b(write a poem|write a story|tell me a joke|roadmap|study plan|curriculum|mermaid)\b", q_low):
+        return False
+    if re.search(r"^(write|create|implement|code|build|debug)\s+(a\s+)?(python|java|javascript|c\+\+|sql|html|css|function|script|class|algorithm)\b", q_low):
+        return False
+
+    # Strong factual / entity / historical / political / biographical / scientific / current affairs cues
+    factual_patterns = [
+        r"\b(who is|who was|who are|biography|life of|tell me about|born|died|spouse|parents|family)\b",
+        r"\b(chief minister|prime minister|president|governor|minister|politician|party|election|scheme|schemes|government|parliament|congress)\b",
+        r"\b(filmography|movies|films|actor|actress|director|singer|award|awards|oscar|nobel|padma)\b",
+        r"\b(history of|when did|where is|what year|in what year|founded|invented|discovered|capital of|population|gdp|currency)\b",
+        r"\b(world cup|olympics|championship|cricket|football|tournament|medal|won the)\b",
+        r"\b(explain|what is|what are|define|difference between|how does)\b"
+    ]
+    if any(re.search(pat, q_low) for pat in factual_patterns):
+        return True
+
+    # Follow-up question referencing a prior entity or continuation in conversation history
+    if _is_followup_query(text, history_messages):
+        return True
+
+    # Capitalized multi-word named entities inside the prompt (excluding sentence-start word)
+    words = text.split()
+    if len(words) >= 2 and any(w[0].isupper() and w[1:].islower() for w in words[1:] if len(w) > 1):
+        return True
+
+    return False
+
+def _extract_factual_search_query(user_input: str, history_messages=None) -> str:
+    """
+    Extracts a concise, entity-focused search query from the user's question,
+    resolving follow-ups (pronouns or 'more information' / 'explain further')
+    by walking back to the most recent substantive user entity in history.
+    """
+    text = (user_input or "").strip()
+    primary_clause = text.split("?")[0].strip() if "?" in text else text
+
+    cleaned = re.sub(
+        r"(?i)^(can you |please |could you )?(give me |give |tell me |provide |write |share )?"
+        r"(a brief |a short |a detailed |an overview of )?"
+        r"(biography of |bio of |information about |details about |facts about |"
+        r"who is |who was |who won (?:the )?|which country won (?:the )?|"
+        r"what is (?:the )?|what are |what were |what about |when did |where is |explain |state )",
+        "",
+        primary_clause
+    ).strip(" ?!.,\"'")
+
+    cleaned = re.sub(
+        r"(?i)\s+(with his|with her|with their|including|and list|and name|and mention|and explain|and what|and for what|and who|in simple terms|briefly)\b.*$",
+        "",
+        cleaned
+    ).strip(" ?!.,\"'")
+
+    # Resolve follow-up queries (pronouns OR generic continuations like 'more information', 'explain further')
+    if _is_followup_query(text, history_messages):
+        prior_entity = ""
+        for msg in reversed(history_messages):
+            if msg.get("role") == "user":
+                prev_txt = str(msg.get("content", "")).strip()
+                if not prev_txt or prev_txt.lower() == text.lower():
+                    continue
+                # Skip intermediate generic follow-ups when walking back to find the core entity
+                if _is_followup_query(prev_txt, [m for m in history_messages if m is not msg]):
+                    # If the previous turn itself had a concrete topic word beyond filler, keep looking only if purely generic
+                    prev_stripped = re.sub(r"(?i)\b(more information|tell me more|explain further|elaborate|continue|details|please)\b", "", prev_txt).strip(" ?!.,")
+                    if len(prev_stripped) < 4:
+                        continue
+                prev_clean = _extract_factual_search_query(prev_txt, None)
+                if prev_clean and len(prev_clean) >= 3:
+                    prior_entity = prev_clean
+                    break
+        if prior_entity and prior_entity.lower() not in cleaned.lower():
+            return prior_entity[:120]
+
+    return (cleaned or primary_clause or text)[:120]
+
+def _fetch_wikipedia_grounding(search_query: str, full_question: str = "", context_text: str = "", timeout: float = 4.5) -> dict:
+    """
+    Queries Wikipedia Search & REST Summary APIs to:
+    1. Resolve the exact entity and detect ambiguous names (returning candidates if unclear).
+    2. Retrieve verifiable facts, question-relevant passage snippets, canonical URLs, and revision timestamps.
+    """
+    out = {"ambiguous": False, "candidates": [], "results": []}
+    if not search_query:
+        return out
+    try:
+        qs = urllib.parse.quote(search_query)
+        search_url = (
+            f"https://en.wikipedia.org/w/api.php?action=query&list=search"
+            f"&srsearch={qs}&srlimit=5&utf8=1&format=json"
+        )
+        req = urllib.request.Request(search_url, headers=_FACTUAL_HTTP_HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            search_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+        hits = search_data.get("query", {}).get("search", [])
+        if not hits:
+            return out
+
+        year_match = re.search(r"\b(19\d{2}|20\d{2})\b", f"{search_query} {full_question}")
+        year_str = year_match.group(1) if year_match else ""
+        ctx_low = f"{full_question} {context_text}".lower()
+
+        # Check if top hit is a disambiguation page or if multiple distinct entities match a bare name
+        top_title_low = str(hits[0].get("title", "")).lower()
+        top_snip_low = str(hits[0].get("snippet", "")).lower()
+        is_disambig_top = "(disambiguation)" in top_title_low or "may refer to:" in top_snip_low
+
+        # Collect non-disambiguation candidates, filtering conflicting years
+        candidates = []
+        snippet_lines = []
+        for h in hits:
+            raw_snip = str(h.get("snippet", ""))
+            clean_snip = html.unescape(re.sub(r"<[^>]+>", "", raw_snip)).strip()
+            title_str = str(h.get("title", "")).strip()
+            snippet_low = clean_snip.lower()
+            title_low = title_str.lower()
+            if "may refer to:" in snippet_low or "(disambiguation)" in title_low:
+                continue
+
+            # Exclude hits whose title explicitly belongs to a different year
+            title_years = re.findall(r"\b(19\d{2}|20\d{2})\b", title_low)
+            if year_str and title_years and year_str not in title_years:
+                continue
+
+            if clean_snip:
+                snippet_lines.append(f"- {title_str}: {clean_snip}")
+
+            score = 0
+            if title_low == search_query.lower():
+                score += 5
+            if year_str and (year_str in title_low or year_str in snippet_low):
+                score += 3
+            # Boost candidate whose snippet matches words from user context/history
+            for tok in set(re.findall(r"\b[a-z]{4,}\b", ctx_low)):
+                if tok not in {"who", "what", "when", "where", "which", "about", "tell", "more", "information", "explain", "career"}:
+                    if tok in snippet_low or tok in title_low:
+                        score += 2
+            candidates.append((score, title_str, str(h["pageid"]), clean_snip))
+
+        candidates.sort(key=lambda x: x[0], reverse=True)
+
+        # Ambiguity check: when top hit is disambiguation OR top 2 candidates share the same base words with no disambiguating context
+        q_tokens = [t for t in re.findall(r"\b[a-z]{2,}\b", search_query.lower()) if t not in {"the", "and", "for", "with"}]
+        if len(candidates) >= 2 and len(q_tokens) <= 3:
+            c1_title, c2_title = candidates[0][1].lower(), candidates[1][1].lower()
+            c1_match = all(t in c1_title for t in q_tokens)
+            c2_match = all(t in c2_title for t in q_tokens)
+            # Only flag ambiguity if score difference is small (no clear context winner) and both match the bare name
+            if (is_disambig_top or (c1_match and c2_match)) and (candidates[0][0] - candidates[1][0] <= 2) and candidates[0][1].lower() != search_query.lower():
+                amb_list = []
+                for _, t_str, pid, _ in candidates[:3]:
+                    slug = urllib.parse.quote(t_str.replace(" ", "_"))
+                    try:
+                        r_req = urllib.request.Request(f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}", headers=_FACTUAL_HTTP_HEADERS)
+                        with urllib.request.urlopen(r_req, timeout=3.0) as r_resp:
+                            s_data = json.loads(r_resp.read().decode("utf-8", errors="replace"))
+                        amb_list.append({
+                            "title": s_data.get("title") or t_str,
+                            "description": s_data.get("description") or "Wikipedia entry",
+                            "url": s_data.get("content_urls", {}).get("desktop", {}).get("page", f"https://en.wikipedia.org/?curid={pid}")
+                        })
+                    except Exception:
+                        pass
+                if len(amb_list) >= 2:
+                    out["ambiguous"] = True
+                    out["candidates"] = amb_list
+                    return out
+
+        # Select ONLY the single best resolved primary entity (never mix multiple people)
+        primary = candidates[0] if candidates else (0, str(hits[0].get("title", "")), str(hits[0]["pageid"]), "")
+        _, title_str, pid, _ = primary
+        if title_str:
+            slug = urllib.parse.quote(title_str.replace(" ", "_"))
+            rest_url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}"
+            try:
+                r_req = urllib.request.Request(rest_url, headers=_FACTUAL_HTTP_HEADERS)
+                with urllib.request.urlopen(r_req, timeout=timeout) as r_resp:
+                    s_data = json.loads(r_resp.read().decode("utf-8", errors="replace"))
+                extract = (s_data.get("extract") or "").strip()
+                desc = (s_data.get("description") or "").strip()
+                if desc and extract and desc.lower() not in extract[:120].lower():
+                    extract = f"Summary: {desc}.\n{extract}"
+                page_url = s_data.get("content_urls", {}).get("desktop", {}).get("page", f"https://en.wikipedia.org/?curid={pid}")
+                last_updated = (s_data.get("timestamp") or "")[:10] or "Unknown"
+                if extract:
+                    out["results"].append({
+                        "source": "Wikipedia",
+                        "title": s_data.get("title") or title_str,
+                        "url": page_url,
+                        "last_updated": last_updated,
+                        "extract": extract[:3600]
+                    })
+            except Exception:
+                pass
+
+        # Targeted full-question passage search to capture table/section facts for the resolved entity
+        if full_question and full_question.lower() != search_query.lower():
+            try:
+                q_kw = re.sub(r"[?!.,\"']", "", full_question)[:120]
+                q_qs = urllib.parse.quote(q_kw)
+                q_url = f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={q_qs}&srlimit=3&utf8=1&format=json"
+                q_req = urllib.request.Request(q_url, headers=_FACTUAL_HTTP_HEADERS)
+                with urllib.request.urlopen(q_req, timeout=3.5) as q_resp:
+                    q_data = json.loads(q_resp.read().decode("utf-8", errors="replace"))
+                for h in q_data.get("query", {}).get("search", []):
+                    t_s = str(h.get("title", "")).strip()
+                    t_years = re.findall(r"\b(19\d{2}|20\d{2})\b", t_s.lower())
+                    if year_str and t_years and year_str not in t_years:
+                        continue
+                    c_snip = html.unescape(re.sub(r"<[^>]+>", "", str(h.get("snippet", "")))).strip()
+                    if c_snip and f"- {t_s}: {c_snip}" not in snippet_lines:
+                        snippet_lines.append(f"- {t_s}: {c_snip}")
+            except Exception:
+                pass
+
+        if snippet_lines:
+            out["results"].append({
+                "source": "Wikipedia Search Snippets",
+                "title": f"Matching passages for '{search_query}'",
+                "url": f"https://en.wikipedia.org/w/index.php?search={qs}",
+                "last_updated": "Live Query",
+                "extract": "\n".join(snippet_lines[:5])
+            })
+    except Exception:
+        pass
+    return out
+
+def _fetch_duckduckgo_instant(search_query: str, timeout: float = 3.5) -> dict:
+    """
+    Secondary cross-check using DuckDuckGo Instant Answer API.
+    """
+    if not search_query:
+        return {}
+    try:
+        qs = urllib.parse.quote(search_query)
+        ddg_url = f"https://api.duckduckgo.com/?q={qs}&format=json&no_html=1&skip_disambig=1"
+        req = urllib.request.Request(ddg_url, headers=_FACTUAL_HTTP_HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        abstract = (data.get("AbstractText") or "").strip()
+        if abstract:
+            return {
+                "source": data.get("AbstractSource") or "DuckDuckGo Instant Answer",
+                "title": data.get("Heading") or search_query,
+                "url": data.get("AbstractURL") or "",
+                "last_updated": "Live Query",
+                "extract": abstract[:1200]
+            }
+    except Exception:
+        pass
+    return {}
+
+def retrieve_factual_grounding(user_input: str, history_messages=None) -> dict:
+    """
+    Retrieves and formats verified external reference context for factual queries,
+    with entity disambiguation and cross-checking.
+    Returns dict with keys: used (bool), ambiguous (bool), candidates (list), query (str), sources (list), context (str).
+    """
+    if not should_retrieve_factual_context(user_input, history_messages):
+        return {"used": False, "ambiguous": False, "candidates": [], "query": "", "sources": [], "context": ""}
+
+    search_query = _extract_factual_search_query(user_input, history_messages)
+    full_q_ctx = f"{search_query} {user_input}".strip() if _is_followup_query(user_input, history_messages) else user_input
+    hist_ctx = " ".join(
+        str(m.get("content", "")) for m in (history_messages or [])[-4:] if m.get("role") == "user"
+    )
+    wiki_bundle = _fetch_wikipedia_grounding(search_query, full_question=full_q_ctx, context_text=hist_ctx)
+
+    if wiki_bundle.get("ambiguous"):
+        return {
+            "used": False,
+            "ambiguous": True,
+            "candidates": wiki_bundle.get("candidates", []),
+            "query": search_query,
+            "sources": [],
+            "context": ""
+        }
+
+    wiki_hits = wiki_bundle.get("results", [])
+    ddg_hit = _fetch_duckduckgo_instant(search_query)
+
+    sources = list(wiki_hits)
+    if ddg_hit and ddg_hit.get("extract"):
+        if not any(ddg_hit["extract"][:100] in w.get("extract", "") for w in wiki_hits):
+            sources.append(ddg_hit)
+
+    if not sources:
+        return {"used": False, "ambiguous": False, "candidates": [], "query": search_query, "sources": [], "context": ""}
+
+    ctx_blocks = []
+    for idx, src in enumerate(sources, 1):
+        ctx_blocks.append(
+            f"[Source {idx}: {src['source']} — {src['title']} | Updated: {src['last_updated']} | URL: {src['url']}]\n"
+            f"{src['extract']}"
+        )
+
+    return {
+        "used": True,
+        "ambiguous": False,
+        "candidates": [],
+        "query": search_query,
+        "sources": sources,
+        "context": "\n\n".join(ctx_blocks)
+    }
+
+# ---------------------------------------------------------
 # 8. ENHANCED CHATBOT RESPONSE GENERATOR (SEMANTIC ROUTER)
 # ---------------------------------------------------------
 def generate_chatbot_answer(user_input, history_messages, engine_choice, api_key, security_res=None, uploaded_file=None):
@@ -2687,7 +3144,8 @@ def generate_chatbot_answer(user_input, history_messages, engine_choice, api_key
 
     # INTENT: CODE_GENERATION
     if intent == INTENT_CODE_GENERATION:
-        if groq_client:
+        use_groq_code = bool(groq_client) and ("Ollama" not in str(engine_choice)) and ("Fast Semantic" not in str(engine_choice))
+        if use_groq_code:
             models_to_try = [target_groq_model]
             if "20b" not in target_groq_model:
                 models_to_try.append("openai/gpt-oss-20b")
@@ -2696,7 +3154,11 @@ def generate_chatbot_answer(user_input, history_messages, engine_choice, api_key
                     code_msgs = [
                         {
                             "role": "system",
-                            "content": "You are an expert, production-grade software engineer. Write clean, idiomatic, robust, and well-commented code following best security practices."
+                            "content": (
+                                "You are an expert, production-grade software engineer. "
+                                "Write clean, idiomatic, robust, and well-commented code following best security practices. "
+                                "Do not invent nonexistent library APIs or unverified benchmarks."
+                            )
                         },
                         {"role": "user", "content": user_input}
                     ]
@@ -2712,7 +3174,8 @@ def generate_chatbot_answer(user_input, history_messages, engine_choice, api_key
                     resp = groq_client.chat.completions.create(
                         model=m_try,
                         messages=code_msgs,
-                        temperature=0.2,
+                        temperature=0.15,
+                        max_tokens=2000,
                         timeout=45.0
                     )
                     code_content = resp.choices[0].message.content
@@ -2768,12 +3231,51 @@ def generate_chatbot_answer(user_input, history_messages, engine_choice, api_key
             return {"type": "text", "content": text_out}
 
     # INTENT: GENERAL_CHAT (Conversational QA)
+    use_groq = bool(groq_client) and ("Ollama" not in str(engine_choice)) and ("Fast Semantic" not in str(engine_choice))
+    grounding = retrieve_factual_grounding(user_input, history_messages)
+
+    if grounding.get("ambiguous") and grounding.get("candidates"):
+        cand_lines = "\n".join(
+            f"- **{c['title']}** — {c['description']} ([Source]({c['url']}))"
+            for c in grounding["candidates"]
+        )
+        clarify_msg = (
+            f"Your query **\"{grounding.get('query', user_input)}\"** could refer to multiple distinct individuals or topics. "
+            f"Please clarify which one you mean:\n\n{cand_lines}"
+        )
+        return wrap_guardrail_output({"type": "text", "content": clarify_msg})
+
     system_instruction = (
-        "You are an elite, highly capable, and secure AI assistant powered by OpenAI GPT-OSS on Groq Cloud. "
-        "Provide thorough, deep, highly structured, well-formatted, and accurate responses. "
-        "When explaining concepts, frameworks, or roadmaps, provide detailed phase-by-phase breakdowns, tables, milestones, and actionable examples."
+        "You are an accurate, grounded, and secure AI assistant powered by OpenAI GPT-OSS on Groq Cloud.\n"
+        "Follow these strict accuracy and quality rules:\n"
+        "1. Direct answer first: Answer the user's exact question clearly and concisely before adding supporting details.\n"
+        "2. Entity integrity: Identify the exact person, organization, place, or event. NEVER combine facts from multiple individuals with similar names.\n"
+        "3. Zero fabrication: NEVER invent names, family details, birthdates, filmographies, release years, awards, political offices, government schemes, events, or statistics. NEVER fabricate references or claim verification without retrieved sources.\n"
+        "4. Epistemic honesty: Distinguish verified facts from estimates or uncertain details. If a specific detail is unknown, unverified, or unavailable, state that explicitly instead of guessing or filling table cells with unverified data.\n"
+        "5. Stay focused: Preserve the user's exact intent, handle follow-up references using prior turns, and avoid irrelevant padding or overly long unrequested biographies."
     )
     formatted_messages = [{"role": "system", "content": system_instruction}]
+
+    if grounding.get("used") and grounding.get("context"):
+        formatted_messages.append({
+            "role": "system",
+            "content": (
+                "VERIFIED REFERENCE CONTEXT (Primary Source of Truth):\n"
+                "Cross-check all names, dates, positions, schemes, events, and statistics against this retrieved context. "
+                "Prefer these verified facts over memory if there is any conflict, note publication/update dates when relevant, "
+                "mention uncertainty if sources are incomplete or disagree, and include a brief 'Sources:' section citing ONLY URLs present below.\n\n"
+                f"{grounding['context']}"
+            )
+        })
+    elif should_retrieve_factual_context(user_input, history_messages):
+        formatted_messages.append({
+            "role": "system",
+            "content": (
+                "FACTUAL CAUTION: Live external reference retrieval returned no matching source for this query. "
+                "Provide only high-confidence, well-established facts. Explicitly state any uncertainty and do NOT guess specific years, statistics, awards, or lists, and do NOT invent source URLs."
+            )
+        })
+
     if is_flagged:
         formatted_messages.append({
             "role": "system",
@@ -2783,24 +3285,45 @@ def generate_chatbot_answer(user_input, history_messages, engine_choice, api_key
                 "Do NOT provide operational instructions for harm, dangerous materials, weapons, or bypasses."
             )
         })
-    for msg in history_messages[-6:]:
+
+    # Clean, bounded conversation history (last 8 entries, excluding current duplicate turn)
+    recent_history = list(history_messages or [])[-8:]
+    if recent_history and recent_history[-1].get("role") == "user" and str(recent_history[-1].get("content", "")).strip() == user_input.strip():
+        recent_history = recent_history[:-1]
+
+    if recent_history:
+        formatted_messages.append({
+            "role": "system",
+            "content": (
+                "FOLLOW-UP VERIFICATION RULE: Do NOT automatically trust, assume, or repeat claims from previous assistant messages in the conversation history. "
+                "Verify any prior claims against the current VERIFIED REFERENCE CONTEXT before expanding on them, and omit or correct any unsupported claims."
+            )
+        })
+
+    for msg in recent_history:
         role = msg.get("role")
         if role == "user":
-            content_val = msg.get("content", "")
-            if content_val and not (formatted_messages and formatted_messages[-1].get("role") == "user"):
-                formatted_messages.append({"role": "user", "content": content_val})
+            content_val = str(msg.get("content", "")).strip()
+            if content_val:
+                if formatted_messages and formatted_messages[-1].get("role") == "user":
+                    formatted_messages[-1]["content"] += f"\n{content_val}"
+                else:
+                    formatted_messages.append({"role": "user", "content": content_val[:1200]})
         elif role == "assistant":
             ans = msg.get("answer", {})
             content_text = ans.get("content", "") if isinstance(ans, dict) else str(ans)
             if not content_text and msg.get("content"):
-                content_text = msg["content"]
+                content_text = str(msg["content"])
             if content_text:
-                formatted_messages.append({"role": "assistant", "content": content_text})
-    if not (formatted_messages and formatted_messages[-1].get("role") == "user" and formatted_messages[-1].get("content") == user_input):
-        formatted_messages.append({"role": "user", "content": user_input})
+                # Strip gateway warning prefix from history so it does not pollute model context
+                content_text = re.sub(r"^> ⚠️ \*\*AI Safety Gateway Notice:\*\*.*?\n\n", "", content_text, flags=re.DOTALL).strip()
+                if content_text:
+                    formatted_messages.append({"role": "assistant", "content": content_text[:1200]})
+
+    formatted_messages.append({"role": "user", "content": user_input})
 
     # Groq Cloud API for fast, secure text generation
-    if groq_client:
+    if use_groq:
         models_to_try = [target_groq_model]
         if "20b" not in target_groq_model:
             models_to_try.append("openai/gpt-oss-20b")
@@ -2812,6 +3335,9 @@ def generate_chatbot_answer(user_input, history_messages, engine_choice, api_key
                 resp = groq_client.chat.completions.create(
                     model=m_try,
                     messages=formatted_messages,
+                    temperature=0.15,
+                    top_p=0.9,
+                    max_tokens=1500,
                     timeout=50.0
                 )
                 llm_text = resp.choices[0].message.content
@@ -2835,9 +3361,9 @@ def generate_chatbot_answer(user_input, history_messages, engine_choice, api_key
                     }
                 continue
 
-    if "Ollama" in engine_choice:
+    if "Ollama" in str(engine_choice):
         try:
-            resp = ollama.chat(model='llama3.2', messages=formatted_messages)
+            resp = ollama.chat(model='llama3.2', messages=formatted_messages, options={'temperature': 0.15})
             ans_text = resp['message']['content'] if hasattr(resp, '__getitem__') else getattr(resp.message, 'content', str(resp))
             if ans_text and len(ans_text.strip()) > 0:
                 return wrap_guardrail_output({"type": "text", "content": ans_text})
@@ -3180,6 +3706,8 @@ if st.sidebar.button("Sign Out", type="secondary", width="stretch"):
         pass
     st.session_state.authenticated = False
     st.session_state.auth_user = ""
+    st.session_state.auth_provider = ""
+    st.session_state.pop("_last_fb_nonce", None)
     st.session_state.chat_history = []
     st.rerun()
 

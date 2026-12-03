@@ -3,3 +3,9 @@ __pycache__/
 .pytest_cache/
 .vscode/
 .streamlit/secrets.toml
+.env
+.env.*
+*.pem
+*.key
+*firebase-adminsdk*.json
+scratch/
