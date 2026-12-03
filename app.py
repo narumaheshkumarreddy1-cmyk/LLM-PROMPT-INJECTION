@@ -696,6 +696,21 @@ def get_firebase_config():
         except Exception:
             pass
 
+    # Fallback: read .streamlit/secrets.toml directly if st.secrets cached an older snapshot
+    if not all(cfg.get(k) for k in required_keys) and toml is not None:
+        try:
+            sec_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".streamlit", "secrets.toml")
+            if os.path.exists(sec_path):
+                with open(sec_path, "r", encoding="utf-8") as f:
+                    raw_sec = toml.load(f)
+                fb_file = raw_sec.get("firebase", {})
+                if isinstance(fb_file, dict):
+                    for k in required_keys + optional_keys:
+                        if not cfg.get(k) and fb_file.get(k):
+                            cfg[k] = str(fb_file[k]).strip()
+        except Exception:
+            pass
+
     env_map = {
         "apiKey": "FIREBASE_API_KEY",
         "authDomain": "FIREBASE_AUTH_DOMAIN",
