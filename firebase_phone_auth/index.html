@@ -289,13 +289,16 @@
         return "reCAPTCHA or SMS verification failed. Confirm your domain is authorized and India (+91) is allowed under Firebase SMS Region Policy.";
       }
       if (code === "auth/unauthorized-domain") {
-        return `Domain "${window.location.hostname}" is not authorized in Firebase Console -> Authentication -> Settings -> Authorized domains.`;
+        return `Unauthorized domain (${code}): "${window.location.hostname}" must be added in Firebase Console -> Authentication -> Settings -> Authorized domains.`;
       }
       if (code === "auth/operation-not-allowed") {
-        return "Phone Sign-In is not enabled in Firebase Console (Authentication -> Sign-in method -> Phone). Enable it in Firebase Console and try again.";
+        if (msg.toLowerCase().includes("region") || msg.toLowerCase().includes("sms unable to be sent")) {
+          return `SMS Region Policy (${code}): ${msg} Allow India (+91) under Firebase Console -> Authentication -> Settings -> SMS region policy, or use your exact configured Firebase test number.`;
+        }
+        return `Firebase Error (${code}): ${msg}`;
       }
-      if (code === "auth/network-request-failed") return "Network error while contacting Firebase. Check your internet connection.";
-      return "Authentication failed (" + (code || "error") + "): " + msg;
+      if (code === "auth/network-request-failed") return `Network error (${code}): Unable to contact Firebase. Check your internet connection.`;
+      return `Authentication failed (${code || "error"}): ${msg}`;
     }
 
     function rebuildRecaptcha() {
