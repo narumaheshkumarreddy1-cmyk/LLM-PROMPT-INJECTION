@@ -161,6 +161,7 @@
     let selectedCountry = COUNTRIES[0]; // Default: India (+91)
     let firebaseReady = false;
     let recaptchaVerifier = null;
+    let recaptchaSeq = 0;
     let confirmationResult = null;
     let currentPhone = "";
     let resendTimer = null;
@@ -300,9 +301,15 @@
     function rebuildRecaptcha() {
       if (recaptchaVerifier) {
         try { recaptchaVerifier.clear(); } catch (e) {}
+        recaptchaVerifier = null;
       }
-      document.getElementById("recaptcha-container").innerHTML = "";
-      recaptchaVerifier = new firebase.auth.RecaptchaVerifier("recaptcha-container", { size: "invisible" });
+      const container = document.getElementById("recaptcha-container");
+      container.innerHTML = "";
+      recaptchaSeq += 1;
+      const slot = document.createElement("div");
+      slot.id = "recaptcha-slot-" + recaptchaSeq;
+      container.appendChild(slot);
+      recaptchaVerifier = new firebase.auth.RecaptchaVerifier(slot.id, { size: "invisible" });
     }
 
     function initFirebase(cfg) {
